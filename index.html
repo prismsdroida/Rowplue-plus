@@ -60,6 +60,7 @@
             <ul class="scan-error-tips">
               <li>Fill the frame with the candle chart. Keep the screen flat and avoid glare.</li>
               <li>Tap Take a photo again. The live view retries every frame until it finds the bars.</li>
+              <li>On a computer, copy a screenshot and press Ctrl+V here, or drop the file anywhere on this page.</li>
             </ul>
           </div>
           <button id="scan-error-close" class="icon-btn" type="button" aria-label="Dismiss message">
@@ -178,7 +179,7 @@
               <div class="capture-bottom">
                 <div>
                   <strong id="capture-status">Drop a chart here</strong>
-                  <span id="capture-sub">or tap to pick a screenshot</span>
+                  <span id="capture-sub">tap to pick a screenshot · or paste with Ctrl+V</span>
                 </div>
                 <span class="capture-arrow" aria-hidden="true">
                   <svg viewBox="0 0 24 24"><path d="M7 17 17 7M8.5 7H17v8.5" /></svg>
@@ -420,6 +421,7 @@
         <div class="camera-actions">
           <button id="camera-shutter" class="btn btn-primary btn-large" type="button">Read this frame</button>
           <button id="camera-fallback" class="btn btn-secondary" type="button">Use phone camera</button>
+          <button id="camera-pick" class="btn btn-secondary" type="button">Choose an image</button>
         </div>
       </div>
     </div>

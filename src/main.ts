@@ -195,6 +195,7 @@ const cameraLive = byId<HTMLElement>('camera-live')
 const cameraShutter = byId<HTMLButtonElement>('camera-shutter')
 const cameraCloseBtn = byId<HTMLButtonElement>('camera-close')
 const cameraFallbackBtn = byId<HTMLButtonElement>('camera-fallback')
+const cameraPickBtn = byId<HTMLButtonElement>('camera-pick')
 const cameraSheetError = byId<HTMLElement>('camera-sheet-error')
 
 const demoButtons = [...document.querySelectorAll<HTMLButtonElement>('.demo-btn')]
@@ -343,7 +344,7 @@ function setCaptureBusy(busy: boolean): void {
     captureSub.textContent = 'Finding red and green bars on this device'
   } else {
     captureStatus.textContent = 'Drop a chart here'
-    captureSub.textContent = 'or tap to pick a screenshot'
+    captureSub.textContent = 'tap to pick a screenshot · or paste with Ctrl+V'
   }
 }
 
@@ -1169,6 +1170,21 @@ function usePhoneCamera(): void {
   cameraInput.click()
 }
 
+function pickImageFile(): void {
+  closeCameraSheet()
+  hideScanError()
+  setView('scan')
+  uploadInput.click()
+}
+
+/** Take an image from the clipboard or from a file dropped anywhere on the page. */
+function acceptImageFile(file: File | null | undefined): void {
+  if (!file) return
+  if (currentView !== 'scan') goScan()
+  else closeCameraSheet()
+  void handleFile(file, 'upload')
+}
+
 /* ─────────────────────────────────────────────────────────────
    Event wiring
    ───────────────────────────────────────────────────────────── */
@@ -1182,6 +1198,43 @@ cameraShutter.addEventListener('click', () => {
 })
 cameraCloseBtn.addEventListener('click', () => closeCameraSheet())
 cameraFallbackBtn.addEventListener('click', usePhoneCamera)
+cameraPickBtn.addEventListener('click', pickImageFile)
+
+// Paste a screenshot with Ctrl+V (or Cmd+V). This works anywhere on the page.
+document.addEventListener('paste', (event) => {
+  const data = event.clipboardData
+  if (!data) return
+  let file: File | null = null
+  for (const item of data.items ?? []) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      file = item.getAsFile()
+      if (file) break
+    }
+  }
+  if (!file) {
+    for (const candidate of data.files ?? []) {
+      if (candidate.type.startsWith('image/')) {
+        file = candidate
+        break
+      }
+    }
+  }
+  if (!file) return
+  event.preventDefault()
+  acceptImageFile(file)
+})
+
+// Drop a screenshot anywhere on the page, not only on the capture card.
+window.addEventListener('dragover', (event) => {
+  if (event.dataTransfer?.types?.includes('Files')) event.preventDefault()
+})
+window.addEventListener('drop', (event) => {
+  if (event.target instanceof Node && dropzone.contains(event.target)) return
+  const file = event.dataTransfer?.files?.[0]
+  if (!file) return
+  event.preventDefault()
+  acceptImageFile(file)
+})
 cameraSheet.addEventListener('click', (event) => {
   if (event.target === cameraSheet) closeCameraSheet()
 })

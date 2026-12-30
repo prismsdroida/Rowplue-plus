@@ -26,6 +26,8 @@ A phone-first installable PWA. Photograph a live candlestick chart, read up to 2
    - At hold expiry the call switches only if the background call is still different. The switch is announced (`BUY → SELL`) and a new hold starts for the new call. If the background call matches again, the call stays and the next check window starts with no alert.
    - A call can change at most once per hold period.
 
+You can add a chart in five ways: **Take a photo** (live camera view), **Choose image** (phone gallery or files), paste with **Ctrl+V / Cmd+V**, drop a file anywhere on the page, or use a demo chart. The camera view also has **Use phone camera** and **Choose an image** buttons when the live camera is blocked.
+
 The demo charts are generated at build time by `scripts/build-assets.mjs` and go through the same pixel reader. If a demo image cannot be read, the app falls back to the built-in demo series.
 
 ## Commands
