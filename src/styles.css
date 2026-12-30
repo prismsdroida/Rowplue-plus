@@ -2370,6 +2370,316 @@ p {
   }
 }
 
+/* ─────────────────────────────────────────────────────────────
+   Live camera scanner
+   ───────────────────────────────────────────────────────────── */
+.camera-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: max(14px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
+  background: rgba(3, 10, 8, 0.88);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.camera-sheet-card {
+  display: grid;
+  gap: 12px;
+  width: min(560px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.camera-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.camera-sheet-head strong {
+  font-size: 16px;
+  letter-spacing: -0.01em;
+}
+
+.camera-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  max-height: 58vh;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: #030a08;
+  overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.camera-view {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #030a08;
+}
+
+.camera-guide {
+  position: absolute;
+  inset: 14% 8%;
+  pointer-events: none;
+}
+
+.camera-guide span {
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  border: 2px solid rgba(199, 248, 107, 0.6);
+  transition: border-color 0.2s ease;
+}
+
+.camera-guide span:nth-child(1) {
+  top: 0;
+  left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-top-left-radius: 8px;
+}
+
+.camera-guide span:nth-child(2) {
+  top: 0;
+  right: 0;
+  border-left: 0;
+  border-bottom: 0;
+  border-top-right-radius: 8px;
+}
+
+.camera-guide span:nth-child(3) {
+  bottom: 0;
+  left: 0;
+  border-right: 0;
+  border-top: 0;
+  border-bottom-left-radius: 8px;
+}
+
+.camera-guide span:nth-child(4) {
+  bottom: 0;
+  right: 0;
+  border-left: 0;
+  border-top: 0;
+  border-bottom-right-radius: 8px;
+}
+
+.camera-sheet.is-ready .camera-frame {
+  border-color: rgba(199, 248, 107, 0.55);
+  box-shadow: 0 0 0 1px rgba(199, 248, 107, 0.3), 0 0 28px rgba(199, 248, 107, 0.12);
+}
+
+.camera-sheet.is-ready .camera-guide span {
+  border-color: var(--lime);
+}
+
+.camera-hint {
+  min-height: 2.8em;
+  color: var(--text-soft);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.camera-sheet.is-ready .camera-hint {
+  color: var(--lime);
+}
+
+.camera-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.camera-actions .btn {
+  flex: 1 1 170px;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Live numbers
+   ───────────────────────────────────────────────────────────── */
+.guard-live-read {
+  display: grid;
+  gap: 10px;
+  padding: 12px 12px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.guard-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.guard-live-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+}
+
+.guard-live-tag i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted-2);
+}
+
+.guard-live-tag.is-live {
+  color: var(--lime);
+}
+
+.guard-live-tag.is-live i {
+  background: var(--lime);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.guard-live-sub {
+  color: var(--muted-2);
+  font-size: 11.5px;
+}
+
+.guard-live-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.guard-live-cell {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(3, 12, 9, 0.55);
+}
+
+.guard-live-cell dt {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.guard-live-cell dd {
+  margin: 0;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.guard-live-cell dd[data-tone='up'] {
+  color: var(--green);
+}
+
+.guard-live-cell dd[data-tone='down'] {
+  color: var(--red);
+}
+
+.guard-live-bars-wrap {
+  display: grid;
+  gap: 5px;
+}
+
+.guard-live-bars-label {
+  color: var(--muted-2);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.guard-live-bars {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.live-bar {
+  display: grid;
+  gap: 1px;
+  justify-items: center;
+  padding: 5px 4px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(3, 12, 9, 0.55);
+  font-family: var(--font-mono);
+}
+
+.live-bar em {
+  color: var(--muted-2);
+  font-size: 8.5px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.live-bar b {
+  font-size: 13.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-bar.green b {
+  color: var(--green);
+}
+
+.live-bar.red b {
+  color: var(--red);
+}
+
+.live-bar.latest {
+  border-color: rgba(199, 248, 107, 0.45);
+}
+
+.camera-live {
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(3, 12, 9, 0.55);
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 520px) {
+  .guard-live-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

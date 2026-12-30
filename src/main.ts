@@ -35,7 +35,8 @@ const STORAGE_KEY = 'signalsight.chart.v2'
 const MAX_FILE_BYTES = 25 * 1024 * 1024
 const MONITOR_INTERVAL_MS = 1000
 const FIRST_TICK_DELAY_MS = 650
-const READ_DELAY_MS = 260
+const CAMERA_SHEET_INTERVAL_MS = 420
+const IMAGE_NAME = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i
 
 type ViewName = 'scan' | 'results'
 type SourceKind = 'camera' | 'upload' | 'demo'
@@ -84,8 +85,8 @@ function escapeHtml(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, (character) => HTML_ESCAPES[character])
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms))
+function nextPaint(): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, 0))
 }
 
 function isVerdict(value: unknown): value is Verdict {
@@ -178,10 +179,23 @@ const guardPlaceholder = byId<HTMLElement>('guard-camera-placeholder')
 const guardHoldSelect = byId<HTMLSelectElement>('guard-hold-select')
 const guardToggleBtn = byId<HTMLButtonElement>('guard-toggle')
 const guardError = byId<HTMLElement>('guard-error')
+const guardLiveRead = byId<HTMLDivElement>('guard-live-read')
+const guardLiveTag = byId<HTMLElement>('guard-live-tag')
+const guardLiveGrid = byId<HTMLDListElement>('guard-live-grid')
+const guardLiveBars = byId<HTMLDivElement>('guard-live-bars')
 
 const guardAnnouncer = byId<HTMLElement>('guard-announcer')
 const toastEl = byId<HTMLDivElement>('toast')
 const toastText = byId<HTMLElement>('toast-text')
+
+const cameraSheet = byId<HTMLDivElement>('camera-sheet')
+const cameraView = byId<HTMLVideoElement>('camera-view')
+const cameraHint = byId<HTMLElement>('camera-hint')
+const cameraLive = byId<HTMLElement>('camera-live')
+const cameraShutter = byId<HTMLButtonElement>('camera-shutter')
+const cameraCloseBtn = byId<HTMLButtonElement>('camera-close')
+const cameraFallbackBtn = byId<HTMLButtonElement>('camera-fallback')
+const cameraSheetError = byId<HTMLElement>('camera-sheet-error')
 
 const demoButtons = [...document.querySelectorAll<HTMLButtonElement>('.demo-btn')]
 
@@ -250,6 +264,7 @@ let current: ResultState | null = null
 let holdState: HoldState | null = null
 
 let liveStream: MediaStream | null = null
+let handoffStream: MediaStream | null = null
 let liveStarting = false
 let monitorTimer: number | undefined
 let countdownTimer: number | undefined
@@ -261,6 +276,9 @@ let installPrompt: InstallPromptEvent | null = null
 let lastBannerHtml = ''
 let lastBannerShown = false
 let lastAnnounceTimer: number | undefined
+let sheetStream: MediaStream | null = null
+let sheetTimer: number | undefined
+let sheetBusy = false
 
 /* ─────────────────────────────────────────────────────────────
    View, errors, toast, announcements
@@ -376,18 +394,29 @@ function showResults(scan: ChartScan, source: ScanSource, instantNote?: string):
     resultsNote.hidden = false
   }
   renderResultPanels()
+  renderLiveRead(scan, evaluation)
   setView('results')
   scrollChartToLatest()
   updateGuardUI()
 
   if (source.kind === 'camera') {
-    // A camera scan is the start of a live session. Ask for the camera once the results are shown.
+    // A camera scan is the start of a live session. Keep the open camera if one is handed over.
     window.setTimeout(() => {
       if (current === result && currentView === 'results' && holdState && !holdState.live && !liveStarting) {
         void startLiveWatch()
+      } else {
+        discardHandoffStream()
       }
     }, 420)
+  } else {
+    discardHandoffStream()
   }
+}
+
+function discardHandoffStream(): void {
+  if (!handoffStream) return
+  for (const track of handoffStream.getTracks()) track.stop()
+  handoffStream = null
 }
 
 async function runChartBlob(blob: Blob, source: ScanSource): Promise<void> {
@@ -395,7 +424,8 @@ async function runChartBlob(blob: Blob, source: ScanSource): Promise<void> {
   hideScanError()
   setCaptureBusy(true)
   try {
-    await delay(READ_DELAY_MS)
+    // Let the busy state paint, then read on the next frame. No fixed wait.
+    await nextPaint()
     const scan = await readChartFromBlob(blob)
     if (token !== scanToken) return
     showResults(scan, source)
@@ -409,7 +439,10 @@ async function runChartBlob(blob: Blob, source: ScanSource): Promise<void> {
 }
 
 async function handleFile(file: File, kind: 'camera' | 'upload'): Promise<void> {
-  if (!file.type.startsWith('image/')) {
+  // Phones and camera apps often send an empty type or a generic name. Let the decoder try
+  // any file that looks like an image instead of turning the photo away.
+  const looksLikeImage = file.type.startsWith('image/') || file.type === '' || IMAGE_NAME.test(file.name)
+  if (!looksLikeImage) {
     showScanError('That file is not an image. Choose a JPG, PNG or WEBP chart photo or screenshot.')
     setView('scan')
     return
@@ -433,7 +466,7 @@ async function runDemo(key: DemoKey): Promise<void> {
     if (!response.ok) throw new Error('Demo image could not be loaded.')
     const blob = await response.blob()
     if (!blob.type.startsWith('image/')) throw new Error('Demo image could not be loaded.')
-    await delay(READ_DELAY_MS)
+    await nextPaint()
     const scan = await readChartFromBlob(blob)
     if (token !== scanToken) return
     showResults(scan, source)
@@ -449,9 +482,12 @@ async function runDemo(key: DemoKey): Promise<void> {
 
 function goScan(): void {
   scanToken += 1
+  closeCameraSheet()
+  discardHandoffStream()
   stopLiveWatch()
   current = null
   holdState = null
+  guardLiveRead.hidden = true
   hideScanError()
   setCaptureBusy(false)
   setView('scan')
@@ -479,6 +515,37 @@ function renderResultPanels(): void {
   renderChart(current.scan)
   renderBots(current.evaluation.votes)
   renderFlags(current.evaluation.flags)
+}
+
+/** Live numbers read from the latest frame: bars, colors, RSI, score and the last closes. */
+function renderLiveRead(scan: ChartScan, evaluation: ChartEvaluation): void {
+  guardLiveRead.hidden = false
+  const cells: Array<[string, string, string?]> = [
+    ['Bars', String(scan.usedBars)],
+    ['Green', String(scan.greenBars), 'up'],
+    ['Red', String(scan.redBars), 'down'],
+    ['Last close', `${Math.round(scan.rangePosition)}%`],
+    ['RSI (14)', evaluation.rsi == null ? '—' : String(evaluation.rsi)],
+    ['Panel score', signedScore(evaluation.score)],
+    ['Agreement', `${evaluation.agreement}%`],
+    ['Bot call', evaluation.decision, evaluation.decision === 'BUY' ? 'up' : evaluation.decision === 'SELL' ? 'down' : undefined],
+  ]
+  guardLiveGrid.innerHTML = cells
+    .map(([label, value, tone]) => `<div class="guard-live-cell"><dt>${label}</dt><dd${tone ? ` data-tone="${tone}"` : ''}>${value}</dd></div>`)
+    .join('')
+
+  const recent = scan.candles.slice(-6)
+  guardLiveBars.innerHTML = recent
+    .map(
+      (candle) =>
+        `<span class="live-bar ${candle.color}${candle === recent[recent.length - 1] ? ' latest' : ''}"><em>#${candle.index + 1}</em><b>${Math.round(candle.close)}</b></span>`,
+    )
+    .join('')
+}
+
+function liveReadLine(scan: ChartScan, evaluation: ChartEvaluation): string {
+  const rsi = evaluation.rsi == null ? '—' : String(evaluation.rsi)
+  return `${scan.usedBars} bars · ${scan.greenBars} green · ${scan.redBars} red · last close ${Math.round(scan.rangePosition)}% · RSI ${rsi} · score ${signedScore(evaluation.score)} · ${evaluation.decision}`
 }
 
 function renderVerdict(evaluation: ChartEvaluation): void {
@@ -679,6 +746,12 @@ function updateGuardUI(): void {
   guardLiveLabel.textContent = liveStarting ? 'Starting camera' : live ? 'Watching live' : 'Camera off'
   guardToggleBtn.textContent = liveStarting ? 'Starting…' : live ? 'Stop live watch' : 'Start live watch'
   guardToggleBtn.disabled = liveStarting
+  const tagText = live ? 'LIVE READ · EACH FRAME' : 'LAST READ · LIVE WATCH OFF'
+  if (guardLiveTag.dataset.mode !== tagText) {
+    guardLiveTag.dataset.mode = tagText
+    guardLiveTag.classList.toggle('is-live', live)
+    guardLiveTag.innerHTML = `<i></i>${tagText}`
+  }
   guardVideo.hidden = !live
   guardPlaceholder.hidden = live
   guardHoldSelect.value = String(state.holdSeconds)
@@ -752,21 +825,75 @@ function stopLiveWatch(): void {
   updateGuardUI()
 }
 
-function cameraErrorMessage(error: unknown): string {
-  const name = error instanceof Error ? error.name : ''
-  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-    return 'Live camera is not available in this browser. Open the app on HTTPS or use Scan another to check a new chart.'
+function cameraSupportProblem(): string {
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    return 'The camera needs a secure HTTPS page. Open the app on HTTPS, or use your phone camera to take a photo.'
   }
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return 'This browser does not give the page a live camera. Use your phone camera to take a photo.'
+  }
+  return ''
+}
+
+function cameraErrorMessage(error: unknown): string {
+  const problem = cameraSupportProblem()
+  if (problem) return problem
+  const name = error instanceof Error ? error.name : ''
   if (name === 'NotAllowedError' || name === 'SecurityError') {
-    return 'Camera access was blocked. Allow camera permission for this site, then tap Start live watch again.'
+    return 'Camera access is blocked for this site. Open the site settings (the lock or camera icon in the address bar), set Camera to Allow, then tap again.'
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') {
-    return 'No usable camera was found on this device. Scan another chart to check a new photo.'
+    return 'No usable camera was found on this device. Use your phone camera to take a photo instead.'
   }
   if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') {
-    return 'The camera is busy in another app. Close that app and tap Start live watch again.'
+    return 'The camera is busy in another app. Close that app, then tap again.'
   }
-  return 'Live camera could not start. Check camera permission and try again.'
+  return 'The camera could not start. Check camera permission for this site and tap again.'
+}
+
+async function readCameraPermission(): Promise<'granted' | 'prompt' | 'denied' | 'unknown'> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return 'unknown'
+    const status = await navigator.permissions.query({ name: 'camera' as PermissionName })
+    return status.state
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
+ * Ask for the camera once, with a clear message when permission is blocked.
+ * Falls back to looser video settings when the phone rejects the preferred size.
+ */
+async function requestCameraStream(): Promise<MediaStream> {
+  if (cameraSupportProblem()) {
+    const error = new Error('unsupported')
+    error.name = 'NotSupportedError'
+    throw error
+  }
+  if ((await readCameraPermission()) === 'denied') {
+    const error = new Error('blocked')
+    error.name = 'NotAllowedError'
+    throw error
+  }
+  const attempts: MediaStreamConstraints[] = [
+    { audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } },
+    { audio: false, video: { facingMode: { ideal: 'environment' } } },
+    { audio: false, video: true },
+  ]
+  let lastError: unknown = new Error('The camera could not start.')
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints)
+    } catch (error) {
+      lastError = error
+      const name = error instanceof Error ? error.name : ''
+      // Retry only when the settings were rejected. A blocked or missing camera fails at once.
+      if (name === 'OverconstrainedError' || name === 'TypeError' || name === 'NotReadableError' || name === 'AbortError') continue
+      throw error
+    }
+  }
+  throw lastError
 }
 
 function startGuardTimers(): void {
@@ -789,17 +916,14 @@ async function startLiveWatch(): Promise<void> {
   updateGuardUI()
 
   try {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      throw new Error('unsupported')
+    let stream: MediaStream
+    if (handoffStream) {
+      // The scanner sheet is already open. Reuse its camera so the guard starts with no wait.
+      stream = handoffStream
+      handoffStream = null
+    } else {
+      stream = await requestCameraStream()
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
-      },
-    })
 
     // The user may have left the results screen while the permission prompt was open.
     if (currentView !== 'results' || !holdState || current !== resultAtStart) {
@@ -811,11 +935,10 @@ async function startLiveWatch(): Promise<void> {
 
     liveStream = stream
     guardVideo.srcObject = stream
-    try {
-      await guardVideo.play()
-    } catch {
+    // Do not wait for play(): some phones resolve it only after the first frame arrives.
+    void guardVideo.play().catch(() => {
       // The frames may still arrive; the tick skips until readyState is high enough.
-    }
+    })
 
     if (!holdState) {
       stopStreamTracks()
@@ -868,6 +991,7 @@ function handleGuardEvent(
     resultsNote.textContent = `Call switched from ${event.from} to ${event.to}. New ${event.holdSeconds}-second hold started.`
     resultsNote.hidden = false
     renderResultPanels()
+    renderLiveRead(scan, evaluation)
     scrollChartToLatest()
 
     announce(`Call changed from ${event.from} to ${event.to}. New ${event.holdSeconds} second hold started.`)
@@ -895,6 +1019,7 @@ async function runMonitorTick(): Promise<void> {
     const now = Date.now()
     const previousCall = holdState.call
     const evaluation = evaluateChart(scan, lastCall)
+    renderLiveRead(scan, evaluation)
     const reading = { decision: evaluation.decision, confidence: evaluation.confidence }
     const result = recordReading(holdState, reading, now)
     holdState = result.state
@@ -908,10 +1033,161 @@ async function runMonitorTick(): Promise<void> {
 }
 
 /* ─────────────────────────────────────────────────────────────
+   Camera scanner sheet
+   ───────────────────────────────────────────────────────────── */
+
+function stopSheetCapture(stopTracks: boolean): void {
+  if (sheetTimer !== undefined) {
+    window.clearInterval(sheetTimer)
+    sheetTimer = undefined
+  }
+  sheetBusy = false
+  cameraSheet.classList.remove('is-ready')
+  cameraLive.hidden = true
+  cameraLive.textContent = ''
+  if (cameraView.srcObject) cameraView.srcObject = null
+  if (stopTracks && sheetStream) {
+    for (const track of sheetStream.getTracks()) track.stop()
+  }
+  sheetStream = null
+}
+
+function closeCameraSheet(stopTracks = true): void {
+  stopSheetCapture(stopTracks)
+  cameraSheet.hidden = true
+  cameraShutter.disabled = true
+  cameraSheetError.hidden = true
+}
+
+function setSheetHint(text: string): void {
+  cameraHint.textContent = text
+}
+
+function showSheetError(error: unknown): void {
+  cameraSheetError.textContent = cameraErrorMessage(error)
+  cameraSheetError.hidden = false
+  cameraSheet.classList.remove('is-ready')
+  setSheetHint('The live camera did not start. Allow camera access, then tap Try camera again. Or use your phone camera.')
+  cameraShutter.textContent = 'Try camera again'
+  cameraShutter.disabled = false
+  cameraFallbackBtn.classList.remove('btn-secondary')
+  cameraFallbackBtn.classList.add('btn-primary')
+}
+
+async function openCameraSheet(): Promise<void> {
+  hideScanError()
+  closeCameraSheet()
+  cameraSheet.hidden = false
+  cameraShutter.disabled = true
+  cameraShutter.textContent = 'Read this frame'
+  cameraSheetError.hidden = true
+  cameraFallbackBtn.classList.remove('btn-primary')
+  cameraFallbackBtn.classList.add('btn-secondary')
+  setSheetHint('Starting the camera…')
+
+  try {
+    const permission = await readCameraPermission()
+    if (cameraSheet.hidden) return
+    if (permission === 'prompt') setSheetHint('Allow camera access when your browser asks, then point at the chart.')
+
+    const stream = await requestCameraStream()
+
+    if (cameraSheet.hidden) {
+      for (const track of stream.getTracks()) track.stop()
+      return
+    }
+
+    sheetStream = stream
+    cameraView.srcObject = stream
+    // Do not wait for play(): some phones resolve it only after the first frame arrives.
+    void cameraView.play().catch(() => {
+      // Frames may still arrive. The scan loop skips until the video has a size.
+    })
+
+    cameraShutter.disabled = false
+    cameraShutter.textContent = 'Read this frame'
+    setSheetHint('Fill the box with the red and green candles. The app reads frames as you point.')
+    sheetTimer = window.setInterval(scanSheetFrame, CAMERA_SHEET_INTERVAL_MS)
+    window.setTimeout(scanSheetFrame, 150)
+  } catch (error) {
+    if (cameraSheet.hidden) return
+    showSheetError(error)
+  }
+}
+
+function scanSheetFrame(): void {
+  if (cameraSheet.hidden || sheetBusy || cameraView.readyState < 2 || !cameraView.videoWidth) return
+  sheetBusy = true
+  try {
+    const scan = readChartFromVideo(cameraView)
+    cameraSheet.classList.add('is-ready')
+    setSheetHint(`Chart found: ${scan.usedBars} bars. Tap Read this frame.`)
+    cameraLive.textContent = liveReadLine(scan, evaluateChart(scan, lastCall))
+    cameraLive.hidden = false
+  } catch (error) {
+    cameraSheet.classList.remove('is-ready')
+    cameraLive.hidden = true
+    cameraLive.textContent = ''
+    if (error instanceof ChartReadError && error.code === 'too-few' && error.found > 0) {
+      setSheetHint(`Found only ${error.found} candle${error.found === 1 ? '' : 's'}. Move closer and keep the whole chart inside the box.`)
+    } else {
+      setSheetHint('No candles in this frame yet. Point at the red and green bars and move closer.')
+    }
+  } finally {
+    sheetBusy = false
+  }
+}
+
+function useSheetFrame(): void {
+  if (!sheetStream) return
+  let scan: ChartScan
+  try {
+    // Read the frame at the moment of the tap, so a moving chart is read fresh.
+    scan = readChartFromVideo(cameraView)
+  } catch (error) {
+    if (error instanceof ChartReadError && error.code === 'too-few' && error.found > 0) {
+      setSheetHint(`Found only ${error.found} candle${error.found === 1 ? '' : 's'}. Move closer and keep the whole chart inside the box.`)
+    } else {
+      setSheetHint('No candles in this frame yet. Hold steady over the red and green bars, then tap again.')
+    }
+    cameraSheet.classList.remove('is-ready')
+    return
+  }
+
+  const stream = sheetStream
+  stopSheetCapture(false)
+  sheetStream = null
+  cameraSheet.hidden = true
+  cameraShutter.disabled = true
+  cameraSheetError.hidden = true
+  handoffStream = stream
+  showResults(scan, { kind: 'camera', label: 'Camera scan' })
+}
+
+function usePhoneCamera(): void {
+  closeCameraSheet()
+  cameraInput.click()
+}
+
+/* ─────────────────────────────────────────────────────────────
    Event wiring
    ───────────────────────────────────────────────────────────── */
 
-takePhotoBtn.addEventListener('click', () => cameraInput.click())
+takePhotoBtn.addEventListener('click', () => {
+  void openCameraSheet()
+})
+cameraShutter.addEventListener('click', () => {
+  if (sheetStream) useSheetFrame()
+  else void openCameraSheet()
+})
+cameraCloseBtn.addEventListener('click', () => closeCameraSheet())
+cameraFallbackBtn.addEventListener('click', usePhoneCamera)
+cameraSheet.addEventListener('click', (event) => {
+  if (event.target === cameraSheet) closeCameraSheet()
+})
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !cameraSheet.hidden) closeCameraSheet()
+})
 uploadPhotoBtn.addEventListener('click', () => uploadInput.click())
 brandBtn.addEventListener('click', goScan)
 scanAgainBtn.addEventListener('click', goScan)
@@ -987,6 +1263,8 @@ guardToggleBtn.addEventListener('click', () => {
 })
 
 window.addEventListener('pagehide', () => {
+  closeCameraSheet()
+  discardHandoffStream()
   stopLiveWatch()
 })
 

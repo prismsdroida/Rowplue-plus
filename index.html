@@ -59,7 +59,7 @@
             <p id="scan-error-message"></p>
             <ul class="scan-error-tips">
               <li>Fill the frame with the candle chart. Keep the screen flat and avoid glare.</li>
-              <li>Make the red and green bars large. Crop out extra panels or a blurry screenshot works better.</li>
+              <li>Tap Take a photo again. The live view retries every frame until it finds the bars.</li>
             </ul>
           </div>
           <button id="scan-error-close" class="icon-btn" type="button" aria-label="Dismiss message">
@@ -310,6 +310,18 @@
               </div>
             </div>
 
+            <div id="guard-live-read" class="guard-live-read" hidden>
+              <div class="guard-live-head">
+                <span id="guard-live-tag" class="guard-live-tag"><i></i>LAST READ</span>
+                <span class="guard-live-sub">Numbers read from the candles</span>
+              </div>
+              <dl id="guard-live-grid" class="guard-live-grid"></dl>
+              <div class="guard-live-bars-wrap">
+                <span class="guard-live-bars-label">Latest closes · 0–100 of scanned range</span>
+                <div id="guard-live-bars" class="guard-live-bars"></div>
+              </div>
+            </div>
+
             <div class="guard-controls">
               <label class="hold-field guard-hold" for="guard-hold-select">
                 <span>Hold time</span>
@@ -385,6 +397,32 @@
         <span class="footer-meta">No account. No uploads. No market orders.</span>
       </div>
     </footer>
+
+    <!-- Live camera scanner -->
+    <div id="camera-sheet" class="camera-sheet" role="dialog" aria-modal="true" aria-labelledby="camera-sheet-title" hidden>
+      <div class="camera-sheet-card">
+        <div class="camera-sheet-head">
+          <strong id="camera-sheet-title">Point at the red and green candles</strong>
+          <button id="camera-close" class="icon-btn" type="button" aria-label="Close camera">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
+
+        <div class="camera-frame">
+          <video id="camera-view" class="camera-view" muted playsinline aria-label="Live camera view"></video>
+          <div class="camera-guide" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        </div>
+
+        <p id="camera-hint" class="camera-hint" role="status" aria-live="polite">Starting the camera…</p>
+        <p id="camera-live" class="camera-live" hidden></p>
+        <p id="camera-sheet-error" class="guard-error" role="alert" hidden></p>
+
+        <div class="camera-actions">
+          <button id="camera-shutter" class="btn btn-primary btn-large" type="button">Read this frame</button>
+          <button id="camera-fallback" class="btn btn-secondary" type="button">Use phone camera</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Hidden inputs -->
     <input id="camera-input" type="file" accept="image/*" capture="environment" hidden />

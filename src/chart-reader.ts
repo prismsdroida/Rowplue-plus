@@ -1,5 +1,5 @@
 import { buildChartScan } from './analysis'
-import { MAX_BARS, type CandleColor, type ChartScan, type RawCandle } from './types'
+import { MAX_BARS, type ChartScan, type RawCandle } from './types'
 
 export type ChartErrorCode = 'no-candles' | 'too-few' | 'image'
 
@@ -28,6 +28,54 @@ interface Candidate {
   bodyBottom: number
 }
 
+interface MaskProfile {
+  name: string
+  minValue: number
+  minDelta: number
+  minSaturation: number
+  /** Inclusive [from, to] hue ranges for red bars. */
+  redHue: ReadonlyArray<readonly [number, number]>
+  greenHue: ReadonlyArray<readonly [number, number]>
+  /** Ignore hue and sat and use channel dominance. Handles colour casts in photos. */
+  dominance: boolean
+}
+
+const PROFILES: MaskProfile[] = [
+  {
+    name: 'standard',
+    minValue: 55,
+    minDelta: 20,
+    minSaturation: 0.22,
+    redHue: [
+      [332, 360],
+      [0, 24],
+    ],
+    greenHue: [[60, 184]],
+    dominance: false,
+  },
+  {
+    name: 'washed',
+    minValue: 36,
+    minDelta: 12,
+    minSaturation: 0.1,
+    redHue: [
+      [326, 360],
+      [0, 38],
+    ],
+    greenHue: [[44, 204]],
+    dominance: false,
+  },
+  {
+    name: 'channel',
+    minValue: 30,
+    minDelta: 10,
+    minSaturation: 0,
+    redHue: [],
+    greenHue: [],
+    dominance: true,
+  },
+]
+
 function median(values: number[]): number {
   if (values.length === 0) return 0
   const sorted = [...values].sort((a, b) => a - b)
@@ -35,10 +83,18 @@ function median(values: number[]): number {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
 }
 
-function makeMask(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number) {
+function classifyHue(hue: number, profile: MaskProfile): number {
+  for (const [from, to] of profile.redHue) {
+    if (hue >= from && hue <= to) return 2
+  }
+  for (const [from, to] of profile.greenHue) {
+    if (hue >= from && hue <= to) return 1
+  }
+  return 0
+}
+
+function makeMask(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number, profile: MaskProfile) {
   const mask = new Uint8Array(width * height)
-  const greenCols = new Uint32Array(width)
-  const redCols = new Uint32Array(width)
   const total = width * height
 
   for (let index = 0, p = 0; index < total; index++, p += 4) {
@@ -51,27 +107,94 @@ function makeMask(pixels: Uint8ClampedArray | Uint8Array, width: number, height:
     const max = Math.max(r, g, b)
     const min = Math.min(r, g, b)
     const delta = max - min
-    if (max < 55 || delta < 20) continue
-    const saturation = delta / max
-    if (saturation < 0.22) continue
+    if (max < profile.minValue || delta < profile.minDelta) continue
 
-    let hue: number
-    if (max === r) hue = 60 * (((g - b) / delta) % 6)
-    else if (max === g) hue = 60 * ((b - r) / delta + 2)
-    else hue = 60 * ((r - g) / delta + 4)
-    if (hue < 0) hue += 360
+    let colorNumber = 0
+    if (profile.dominance) {
+      // Photos of a screen can tint the whole chart. Choose the winning channel instead of a hue.
+      if (r >= g * 1.12 && r >= b * 1.12) colorNumber = 2
+      else if (g >= r * 1.1 && g >= b * 0.95) colorNumber = 1
+    } else {
+      const saturation = delta / max
+      if (saturation < profile.minSaturation) continue
 
-    const x = index % width
-    if (hue >= 332 || hue <= 24) {
-      mask[index] = 2
-      redCols[x] += 1
-    } else if (hue >= 60 && hue <= 184) {
-      mask[index] = 1
-      greenCols[x] += 1
+      let hue: number
+      if (max === r) hue = 60 * (((g - b) / delta) % 6)
+      else if (max === g) hue = 60 * ((b - r) / delta + 2)
+      else hue = 60 * ((r - g) / delta + 4)
+      if (hue < 0) hue += 360
+      colorNumber = classifyHue(hue, profile)
     }
+
+    if (colorNumber !== 0) mask[index] = colorNumber
   }
 
-  return { mask, greenCols, redCols }
+  return mask
+}
+
+/**
+ * A ghost of glow, blur or a phone's screen pixels can join two candles into one shape.
+ * Split a shape at the empty columns between its body rows, so each candle is read on its own.
+ */
+function splitByBodyGaps(
+  mask: Uint8Array,
+  width: number,
+  colorNumber: number,
+  x0: number,
+  x1: number,
+  top: number,
+  bottom: number,
+): Array<[number, number]> {
+  const spanWidth = x1 - x0 + 1
+  const rowCounts = new Int32Array(bottom - top + 1)
+  let maxRow = 0
+  for (let y = top; y <= bottom; y++) {
+    let count = 0
+    const base = y * width
+    for (let x = x0; x <= x1; x++) {
+      if (mask[base + x] === colorNumber) count += 1
+    }
+    rowCounts[y - top] = count
+    if (count > maxRow) maxRow = count
+  }
+  if (maxRow < 4 || maxRow < spanWidth * 0.8) return []
+
+  // Rows that span almost the whole shape are glow lines or borders, not candle bodies.
+  const bridgeWidth = spanWidth * 0.8
+  let maxBodyRow = 0
+  for (let y = top; y <= bottom; y++) {
+    const count = rowCounts[y - top]
+    if (count < 3 || count >= bridgeWidth) continue
+    if (count > maxBodyRow) maxBodyRow = count
+  }
+  if (maxBodyRow < 3) return []
+
+  // Body rows are the widest non-bridge rows. Wick rows hold only a few pixels.
+  const bodyThreshold = Math.max(3, Math.ceil(maxBodyRow * 0.55))
+  const colCounts = new Int32Array(spanWidth)
+  let hasBodyRow = false
+  for (let y = top; y <= bottom; y++) {
+    const count = rowCounts[y - top]
+    if (count < bodyThreshold || count >= bridgeWidth) continue
+    hasBodyRow = true
+    const base = y * width
+    for (let x = x0; x <= x1; x++) {
+      if (mask[base + x] === colorNumber) colCounts[x - x0] += 1
+    }
+  }
+  if (!hasBodyRow) return []
+
+  const spans: Array<[number, number]> = []
+  let start = -1
+  for (let i = 0; i <= spanWidth; i++) {
+    const filled = i < spanWidth && colCounts[i] > 0
+    if (filled && start < 0) start = i
+    if (!filled && start >= 0) {
+      spans.push([x0 + start, x0 + i - 1])
+      start = -1
+    }
+  }
+  return spans
 }
 
 function extractCandidates(mask: Uint8Array, width: number, height: number): Candidate[] {
@@ -80,7 +203,89 @@ function extractCandidates(mask: Uint8Array, width: number, height: number): Can
   const visited = new Uint8Array(total)
   const stack = new Int32Array(total)
   const maxRunWidth = Math.max(12, width * 0.075)
-  const minHeight = Math.max(6, height * 0.006)
+  const minHeight = Math.max(5, height * 0.005)
+
+  const addBox = (colorNumber: number, sx0: number, sx1: number, compTop: number, compBottom: number) => {
+    const runWidth = sx1 - sx0 + 1
+    if (runWidth < 2 || runWidth > maxRunWidth) return
+
+    let top = compBottom + 1
+    let bottom = -1
+    let area = 0
+    for (let y = compTop; y <= compBottom; y++) {
+      const base = y * width
+      for (let x = sx0; x <= sx1; x++) {
+        if (mask[base + x] === colorNumber) {
+          if (y < top) top = y
+          if (y > bottom) bottom = y
+          area += 1
+        }
+      }
+    }
+    if (bottom < top) return
+
+    const candleHeight = bottom - top + 1
+    if (candleHeight < minHeight || candleHeight > height * 0.82) return
+    // A candle is taller than it is wide. Buttons, icons, tags and horizontal lines fail this test.
+    if (candleHeight < runWidth * 1.05) return
+    if (area / (runWidth * candleHeight) < 0.07) return
+
+    // Body rows are the rows where most of the candle width is filled. Wick rows are thin.
+    const threshold = Math.max(2, Math.ceil(runWidth * 0.48))
+    let bodyStart = -1
+    let bodyEnd = -1
+    let bestLength = 0
+    let currentStart = -1
+    for (let y = top; y <= bottom; y++) {
+      const base = y * width
+      let count = 0
+      for (let x = sx0; x <= sx1; x++) {
+        if (mask[base + x] === colorNumber) count += 1
+      }
+      if (count >= threshold) {
+        if (currentStart < 0) currentStart = y
+        const length = y - currentStart + 1
+        if (length > bestLength) {
+          bestLength = length
+          bodyStart = currentStart
+          bodyEnd = y
+        }
+      } else {
+        currentStart = -1
+      }
+    }
+    if (bestLength === 0 || bodyStart < 0) return
+
+    candidates.push({
+      color: colorNumber === 1 ? 'green' : 'red',
+      x0: sx0,
+      x1: sx1,
+      xCenter: (sx0 + sx1) / 2,
+      width: runWidth,
+      top,
+      bottom,
+      height: candleHeight,
+      area,
+      bodyTop: bodyStart,
+      bodyBottom: bodyEnd,
+    })
+  }
+
+  const emitSpan = (colorNumber: number, sx0: number, sx1: number, compTop: number, compBottom: number, depth: number) => {
+    const runWidth = sx1 - sx0 + 1
+    if (runWidth < 2) return
+
+    if (runWidth <= maxRunWidth) {
+      addBox(colorNumber, sx0, sx1, compTop, compBottom)
+      return
+    }
+
+    // Too wide for one candle. Try to separate the candles that touch or share a glow.
+    if (depth >= 2) return
+    const spans = splitByBodyGaps(mask, width, colorNumber, sx0, sx1, compTop, compBottom)
+    if (spans.length < 2) return
+    for (const [a, b] of spans) emitSpan(colorNumber, a, b, compTop, compBottom, depth + 1)
+  }
 
   // Connected components keep each candle separate, even when a same-colored button
   // or label sits above or below the chart in the same columns.
@@ -95,7 +300,6 @@ function extractCandidates(mask: Uint8Array, width: number, height: number): Can
     let x1 = -1
     let top = height
     let bottom = -1
-    let area = 0
 
     while (stackSize > 0) {
       const point = stack[--stackSize]
@@ -105,7 +309,6 @@ function extractCandidates(mask: Uint8Array, width: number, height: number): Can
       if (x > x1) x1 = x
       if (y < top) top = y
       if (y > bottom) bottom = y
-      area += 1
 
       if (x > 0) {
         const next = point - 1
@@ -137,53 +340,7 @@ function extractCandidates(mask: Uint8Array, width: number, height: number): Can
       }
     }
 
-    const runWidth = x1 - x0 + 1
-    const candleHeight = bottom - top + 1
-    if (runWidth < 2 || runWidth > maxRunWidth) continue
-    if (candleHeight < minHeight || candleHeight > height * 0.72) continue
-    // A candle is a tall shape. Wide buttons, tags and horizontal lines fail this test.
-    if (candleHeight < runWidth * 1.05) continue
-    if (area / (runWidth * candleHeight) < 0.07) continue
-
-    // Body rows are the rows where most of the candle width is filled. Wick rows are thin.
-    const threshold = Math.max(2, Math.ceil(runWidth * 0.48))
-    let bodyStart = -1
-    let bodyEnd = -1
-    let bestLength = 0
-    let currentStart = -1
-    for (let y = top; y <= bottom; y++) {
-      const base = y * width
-      let count = 0
-      for (let xx = x0; xx <= x1; xx++) {
-        if (mask[base + xx] === colorNumber) count += 1
-      }
-      if (count >= threshold) {
-        if (currentStart < 0) currentStart = y
-        const length = y - currentStart + 1
-        if (length > bestLength) {
-          bestLength = length
-          bodyStart = currentStart
-          bodyEnd = y
-        }
-      } else {
-        currentStart = -1
-      }
-    }
-    if (bestLength === 0 || bodyStart < 0) continue
-
-    candidates.push({
-      color: colorNumber === 1 ? 'green' : 'red',
-      x0,
-      x1,
-      xCenter: (x0 + x1) / 2,
-      width: runWidth,
-      top,
-      bottom,
-      height: candleHeight,
-      area,
-      bodyTop: bodyStart,
-      bodyBottom: bodyEnd,
-    })
+    emitSpan(colorNumber, x0, x1, top, bottom, 0)
   }
 
   return candidates
@@ -241,7 +398,7 @@ function dedupeByX(bars: Candidate[]): Candidate[] {
 
 /** Exposed for debugging tests and tuning the reader. */
 export function inspectCandidates(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number): Candidate[] {
-  const { mask } = makeMask(pixels, width, height)
+  const mask = makeMask(pixels, width, height, PROFILES[0])
   return extractCandidates(mask, width, height)
 }
 
@@ -256,24 +413,48 @@ function filterClusterBars(cluster: Candidate[]): Candidate[] {
   return cluster.filter((bar) => !(bar.height < medHeight * 0.45 && bar.width < medWidth * 0.72))
 }
 
-/**
- * Find candlesticks in RGBA pixels. Works on raw image data from a photo, a screenshot or a video frame.
- * Returns the latest bars, oldest first.
- */
-export function detectCandlesFromPixels(
-  pixels: Uint8ClampedArray | Uint8Array,
-  width: number,
-  height: number,
-  maxBars = MAX_BARS,
-): ChartScan {
-  if (width < 20 || height < 20) throw new ChartReadError('image', 'This image is too small to read.')
+/** Neighbouring groups that look like one chart cut by a glare spot or an overlay are joined. */
+function fragmentsMatch(a: Candidate[], b: Candidate[], medianWidth: number): boolean {
+  const maxXA = Math.max(...a.map((bar) => bar.x1))
+  const minXB = Math.min(...b.map((bar) => bar.x0))
+  if (minXB - maxXA > medianWidth * 3) return false
+  const widthA = median(a.map((bar) => bar.width))
+  const widthB = median(b.map((bar) => bar.width))
+  if (widthB < widthA * 0.6 || widthB > widthA * 1.7) return false
+  const heightA = median(a.map((bar) => bar.height))
+  const heightB = median(b.map((bar) => bar.height))
+  return heightB >= heightA * 0.55 && heightB <= heightA * 1.8
+}
 
-  const { mask } = makeMask(pixels, width, height)
-  const candidates = extractCandidates(mask, width, height)
-  if (candidates.length < 3) {
-    throw new ChartReadError('too-few', 'Could not find red and green candlesticks. Frame the price chart closely and try again.', candidates.length)
+function mergeFragments(clusters: Candidate[][], medianWidth: number): Candidate[][] {
+  if (clusters.length < 2) return clusters
+  const merged: Candidate[][] = []
+  for (const cluster of clusters) {
+    const last = merged[merged.length - 1]
+    if (last && fragmentsMatch(last, cluster, medianWidth)) last.push(...cluster)
+    else merged.push([...cluster])
   }
+  return merged
+}
 
+/** Favour a group with more and taller bars and with even spacing. */
+function clusterScore(bars: Candidate[]): number {
+  let score = bars.reduce((sum, bar) => sum + bar.height, 0) + bars.length * 35
+  if (bars.length >= 3) {
+    const ordered = [...bars].sort((a, b) => a.xCenter - b.xCenter)
+    const gaps: number[] = []
+    for (let index = 1; index < ordered.length; index++) gaps.push(ordered[index].xCenter - ordered[index - 1].xCenter)
+    const medGap = median(gaps)
+    const tolerance = Math.max(medGap * 0.75, 2)
+    let irregular = 0
+    for (const gap of gaps) if (Math.abs(gap - medGap) > tolerance) irregular += 1
+    score -= irregular * median(ordered.map((bar) => bar.height)) * 0.9
+  }
+  return score
+}
+
+function pickBars(candidates: Candidate[], height: number): Candidate[] {
+  if (candidates.length === 0) return []
   const sorted = [...candidates].sort((a, b) => a.x0 - b.x0 || a.xCenter - b.xCenter)
   const medianWidth = Math.max(2, median(candidates.map((candidate) => candidate.width)))
   // Thin candles on a small screenshot can have gaps much wider than their bodies.
@@ -302,26 +483,19 @@ export function detectCandlesFromPixels(
 
   let best: Candidate[] = []
   let bestScore = -Infinity
-
-  for (const cluster of clusters) {
+  for (const cluster of mergeFragments(clusters, medianWidth)) {
     const priceBars = dedupeByX(dropVolumeBars(filterClusterBars(cluster), height))
     if (priceBars.length === 0) continue
-    // Prefer a group with more and taller bars. This picks the price chart over small UI marks.
-    const score = priceBars.reduce((sum, bar) => sum + bar.height, 0) + priceBars.length * 35
+    const score = clusterScore(priceBars)
     if (score > bestScore) {
       bestScore = score
       best = priceBars
     }
   }
+  return best
+}
 
-  if (best.length < 3) {
-    throw new ChartReadError(
-      'too-few',
-      `Found only ${best.length} candle${best.length === 1 ? '' : 's'}. Frame at least 3 clear red or green candles and try again.`,
-      best.length,
-    )
-  }
-
+function barsToScan(best: Candidate[], maxBars: number): ChartScan {
   best.sort((a, b) => a.xCenter - b.xCenter)
   const totalDetected = best.length
   const kept = best.slice(-Math.max(1, maxBars))
@@ -337,13 +511,90 @@ export function detectCandlesFromPixels(
   return buildChartScan(raw, totalDetected)
 }
 
+interface PassResult {
+  bars: Candidate[]
+  medWidth: number
+  medHeight: number
+}
 
+function runPass(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number, profile: MaskProfile): PassResult | null {
+  const mask = makeMask(pixels, width, height, profile)
+  const candidates = extractCandidates(mask, width, height)
+  if (candidates.length === 0) return null
+  const bars = pickBars(candidates, height)
+  if (bars.length === 0) return null
+  return {
+    bars,
+    medWidth: median(bars.map((bar) => bar.width)),
+    medHeight: median(bars.map((bar) => bar.height)),
+  }
+}
+
+/**
+ * Find candlesticks in RGBA pixels. Works on raw image data from a photo, a screenshot or a video frame.
+ * Tries a standard color mask first, then a mask for dim or washed-out photos, then one that
+ * ignores hue. A later pass only replaces an earlier one when it finds more candles of the same
+ * size, so text and buttons from a looser mask never win over a clean read.
+ */
+export function detectCandlesFromPixels(
+  pixels: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  maxBars = MAX_BARS,
+): ChartScan {
+  if (width < 20 || height < 20) throw new ChartReadError('image', 'This image is too small to read.')
+
+  let best: Candidate[] = []
+  let partial = 0
+  let reference: PassResult | null = null
+
+  for (const profile of PROFILES) {
+    const pass = runPass(pixels, width, height, profile)
+    if (!pass) continue
+    if (pass.bars.length > partial) partial = pass.bars.length
+    if (pass.bars.length < 3) continue
+
+    if (!reference) {
+      reference = pass
+      best = pass.bars
+      // A clean read of many candles is final. Skip the slower fallback passes.
+      if (best.length >= 12) break
+      continue
+    }
+
+    if (pass.bars.length <= best.length) continue
+    // Reject a loose pass that mostly finds tiny shapes, such as letters or status icons.
+    if (pass.medWidth < reference.medWidth * 0.6 || pass.medHeight < reference.medHeight * 0.5) continue
+    best = pass.bars
+    if (best.length >= maxBars) break
+  }
+
+  if (best.length < 3) {
+    if (partial === 0) {
+      throw new ChartReadError('too-few', 'Could not find red and green candlesticks. Frame the price chart closely and try again.')
+    }
+    throw new ChartReadError(
+      'too-few',
+      `Found only ${partial} candle${partial === 1 ? '' : 's'}. Frame at least 3 clear red or green candles and try again.`,
+      partial,
+    )
+  }
+
+  return barsToScan(best, maxBars)
+}
+
+interface Crop {
+  x: number
+  y: number
+  width: number
+  height: number
+}
 
 function scaledCanvasSize(sourceWidth: number, sourceHeight: number): { width: number; height: number } {
   const longEdge = Math.max(sourceWidth, sourceHeight)
   let scale = 1
   if (longEdge > 2000) scale = 1800 / longEdge
-  else if (longEdge < 800) scale = Math.min(2.6, 1400 / longEdge)
+  else if (longEdge < 800) scale = Math.min(2.6, 1500 / longEdge)
   return {
     width: Math.max(1, Math.round(sourceWidth * scale)),
     height: Math.max(1, Math.round(sourceHeight * scale)),
@@ -354,8 +605,13 @@ function drawToImageData(
   source: CanvasImageSource,
   sourceWidth: number,
   sourceHeight: number,
+  crop?: Crop,
 ): { data: ImageData; width: number; height: number } {
-  const { width, height } = scaledCanvasSize(sourceWidth, sourceHeight)
+  const cropX = crop ? Math.max(0, Math.min(sourceWidth - 1, crop.x)) : 0
+  const cropY = crop ? Math.max(0, Math.min(sourceHeight - 1, crop.y)) : 0
+  const cropWidth = crop ? Math.max(1, Math.min(sourceWidth - cropX, crop.width)) : sourceWidth
+  const cropHeight = crop ? Math.max(1, Math.min(sourceHeight - cropY, crop.height)) : sourceHeight
+  const { width, height } = scaledCanvasSize(cropWidth, cropHeight)
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
@@ -365,12 +621,118 @@ function drawToImageData(
   context.imageSmoothingQuality = 'high'
   context.fillStyle = '#000000'
   context.fillRect(0, 0, width, height)
-  context.drawImage(source, 0, 0, width, height)
+  context.drawImage(source, cropX, cropY, cropWidth, cropHeight, 0, 0, width, height)
   const image = context.getImageData(0, 0, width, height)
   // Release the canvas backing store early on phones.
   canvas.width = 1
   canvas.height = 1
   return { data: image, width, height }
+}
+
+/**
+ * Bounding box of the red and green pixels. Sparse marks at the edges (logos, buttons) are
+ * trimmed so a zoomed retry stays on the chart.
+ */
+function coloredBounds(
+  pixels: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+): { x: number; y: number; width: number; height: number } | null {
+  const cols = new Uint32Array(width)
+  const rows = new Uint32Array(height)
+  let count = 0
+
+  for (let y = 0; y < height; y++) {
+    const base = y * width * 4
+    for (let x = 0; x < width; x++) {
+      const p = base + x * 4
+      const r = pixels[p]
+      const g = pixels[p + 1]
+      const b = pixels[p + 2]
+      const a = pixels.length > p + 3 ? pixels[p + 3] : 255
+      if (a < 90) continue
+      const max = Math.max(r, g, b)
+      const min = Math.min(r, g, b)
+      if (max < 30 || max - min < 10) continue
+      if ((r >= g * 1.12 && r >= b * 1.12) || (g >= r * 1.1 && g >= b * 0.95)) {
+        cols[x] += 1
+        rows[y] += 1
+        count += 1
+      }
+    }
+  }
+  if (count < 24) return null
+
+  const pick = (hist: Uint32Array, edge: number) => {
+    const target = count * edge
+    let acc = 0
+    for (let i = 0; i < hist.length; i++) {
+      acc += hist[i]
+      if (acc >= target) return i
+    }
+    return hist.length - 1
+  }
+  const minX = pick(cols, 0.005)
+  const maxX = pick(cols, 0.995)
+  const minY = pick(rows, 0.005)
+  const maxY = pick(rows, 0.995)
+  if (maxX <= minX || maxY <= minY) return null
+
+  const padX = Math.round((maxX - minX) * 0.04) + 2
+  const padY = Math.round((maxY - minY) * 0.04) + 2
+  const x = Math.max(0, minX - padX)
+  const y = Math.max(0, minY - padY)
+  const x1 = Math.min(width - 1, maxX + padX)
+  const y1 = Math.min(height - 1, maxY + padY)
+  return { x, y, width: x1 - x + 1, height: y1 - y + 1 }
+}
+
+function readFrameFromSource(source: CanvasImageSource, sourceWidth: number, sourceHeight: number): ChartScan {
+  const frame = drawToImageData(source, sourceWidth, sourceHeight)
+  let firstScan: ChartScan | null = null
+  let firstError: ChartReadError | null = null
+  try {
+    firstScan = detectCandlesFromPixels(frame.data.data, frame.width, frame.height)
+  } catch (error) {
+    firstError = error instanceof ChartReadError ? error : new ChartReadError('image', 'This image could not be read.')
+  }
+
+  // When a frame fails, or finds only a few candles, look again at the coloured part only.
+  // The zoom gives small candles more pixels, so thin wicks and bodies survive.
+  if (sourceWidth >= 40 && sourceHeight >= 40 && (!firstScan || firstScan.usedBars < 6)) {
+    const bounds = coloredBounds(frame.data.data, frame.width, frame.height)
+    if (bounds) {
+      const scaleX = sourceWidth / frame.width
+      const scaleY = sourceHeight / frame.height
+      const crop: Crop = {
+        x: Math.max(0, Math.floor(bounds.x * scaleX)),
+        y: Math.max(0, Math.floor(bounds.y * scaleY)),
+        width: Math.ceil(bounds.width * scaleX),
+        height: Math.ceil(bounds.height * scaleY),
+      }
+      crop.width = Math.min(sourceWidth - crop.x, crop.width)
+      crop.height = Math.min(sourceHeight - crop.y, crop.height)
+      const areaRatio = (crop.width * crop.height) / (sourceWidth * sourceHeight)
+      if (areaRatio <= 0.85 && crop.width >= 24 && crop.height >= 24) {
+        try {
+          const zoom = drawToImageData(source, sourceWidth, sourceHeight, crop)
+          const zoomScan = detectCandlesFromPixels(zoom.data.data, zoom.width, zoom.height)
+          if (
+            !firstScan ||
+            zoomScan.usedBars > firstScan.usedBars ||
+            (zoomScan.usedBars === firstScan.usedBars && zoomScan.totalDetected > firstScan.totalDetected)
+          ) {
+            return zoomScan
+          }
+        } catch {
+          // The zoom pass is a retry. Keep the first result or error when it fails.
+        }
+      }
+    }
+  }
+
+  if (firstScan) return firstScan
+  throw firstError ?? new ChartReadError('no-candles', 'Could not find red and green candlesticks. Frame the price chart closely and try again.')
 }
 
 async function loadImageSource(file: Blob): Promise<{ source: CanvasImageSource; width: number; height: number; cleanup: () => void }> {
@@ -408,8 +770,7 @@ export async function readChartFromBlob(file: Blob): Promise<ChartScan> {
   const loaded = await loadImageSource(file)
   try {
     if (!loaded.width || !loaded.height) throw new ChartReadError('image', 'This image has no readable size.')
-    const frame = drawToImageData(loaded.source, loaded.width, loaded.height)
-    return detectCandlesFromPixels(frame.data.data, frame.width, frame.height)
+    return readFrameFromSource(loaded.source, loaded.width, loaded.height)
   } finally {
     loaded.cleanup()
   }
@@ -420,6 +781,5 @@ export function readChartFromVideo(video: HTMLVideoElement): ChartScan {
   if (!video.videoWidth || !video.videoHeight) {
     throw new ChartReadError('image', 'The camera picture is not ready yet.')
   }
-  const frame = drawToImageData(video, video.videoWidth, video.videoHeight)
-  return detectCandlesFromPixels(frame.data.data, frame.width, frame.height)
+  return readFrameFromSource(video, video.videoWidth, video.videoHeight)
 }

@@ -170,6 +170,50 @@ describe('candlestick image reader', () => {
     expect(scan.redBars).toBeGreaterThan(scan.greenBars)
   })
 
+  test('reads a dim, washed-out photo with low colour contrast', () => {
+    const chart = makeChart({ width: 1000, height: 640, count: 12, startX: 100, spacing: 62, clutter: true })
+    // Blend the chart with light gray: low saturation and low contrast, like a phone photo with glare.
+    for (let i = 0; i < chart.pixels.length; i += 4) {
+      chart.pixels[i] = chart.pixels[i] * 0.15 + 168 * 0.85
+      chart.pixels[i + 1] = chart.pixels[i + 1] * 0.15 + 168 * 0.85
+      chart.pixels[i + 2] = chart.pixels[i + 2] * 0.15 + 168 * 0.85
+    }
+    const scan = detectCandlesFromPixels(chart.pixels, chart.width, chart.height)
+    expect(scan.usedBars).toBe(12)
+    expect(scan.greenBars).toBe(8)
+    expect(scan.redBars).toBe(4)
+  })
+
+  test('reads a colour-cast photo where reds drift toward purple', () => {
+    const chart = makeChart({ width: 1000, height: 640, count: 12, startX: 100, spacing: 62 })
+    for (let i = 0; i < chart.pixels.length; i += 4) {
+      if (chart.pixels[i] === 255 && chart.pixels[i + 1] === 93 && chart.pixels[i + 2] === 93) {
+        chart.pixels[i] = 176
+        chart.pixels[i + 1] = 48
+        chart.pixels[i + 2] = 144
+      }
+    }
+    const scan = detectCandlesFromPixels(chart.pixels, chart.width, chart.height)
+    expect(scan.usedBars).toBe(12)
+    expect(scan.greenBars).toBe(8)
+    expect(scan.redBars).toBe(4)
+  })
+
+  test('separates two candles that a glow joins into one shape', () => {
+    const width = 700
+    const height = 420
+    const pixels = createImage(width, height)
+    drawCandle(pixels, width, height, 200, 150, 200, 130, 230, GREEN, 20, 3)
+    drawCandle(pixels, width, height, 400, 160, 210, 140, 240, GREEN, 20, 3)
+    // A 3 px glow line joins the two green bodies into one wide shape.
+    rect(pixels, width, 206, 170, 190, 3, GREEN)
+    drawCandle(pixels, width, height, 500, 190, 240, 170, 270, RED, 20, 3)
+    const scan = detectCandlesFromPixels(pixels, width, height)
+    expect(scan.usedBars).toBe(3)
+    expect(scan.greenBars).toBe(2)
+    expect(scan.redBars).toBe(1)
+  })
+
   test('throws a clear error when there are not enough candles', () => {
     const pixels = createImage(400, 300)
     let error: unknown
