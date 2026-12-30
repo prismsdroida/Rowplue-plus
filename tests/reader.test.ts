@@ -104,6 +104,113 @@ function makeChart(options: {
   return { pixels, centers, width, height }
 }
 
+/** Seven-segment glyphs stand in for the order book numbers on an exchange screen. */
+const SEGMENTS: Record<string, string> = {
+  '0': 'abcdef',
+  '1': 'bc',
+  '2': 'abdeg',
+  '3': 'abcdg',
+  '4': 'bcfg',
+  '5': 'acdfg',
+  '6': 'acdefg',
+  '7': 'abc',
+  '8': 'abcdefg',
+  '9': 'abcdfg',
+}
+
+function drawSegmentText(pixels: Uint8ClampedArray, width: number, height: number, x: number, y: number, text: string, color: RGB) {
+  const w = 7
+  const h = 12
+  let cursor = x
+  for (const ch of text) {
+    if (SEGMENTS[ch]) {
+      const seg = SEGMENTS[ch]
+      if (seg.includes('a')) rect(pixels, width, cursor, y, w, 1, color)
+      if (seg.includes('d')) rect(pixels, width, cursor, y + h, w, 1, color)
+      if (seg.includes('g')) rect(pixels, width, cursor, y + h / 2, w, 1, color)
+      if (seg.includes('f')) rect(pixels, width, cursor, y, 1, h / 2 + 1, color)
+      if (seg.includes('b')) rect(pixels, width, cursor + w - 1, y, 1, h / 2 + 1, color)
+      if (seg.includes('e')) rect(pixels, width, cursor, y + h / 2, 1, h / 2 + 1, color)
+      if (seg.includes('c')) rect(pixels, width, cursor + w - 1, y + h / 2, 1, h / 2 + 1, color)
+    } else if (ch === '.') {
+      rect(pixels, width, cursor + 1, y + h - 1, 2, 2, color)
+    } else if (ch === ',') {
+      rect(pixels, width, cursor + 1, y + h, 2, 3, color)
+    }
+    cursor += 11
+  }
+  void height
+}
+
+const TEAL: RGB = [45, 212, 180]
+const CORAL: RGB = [246, 70, 93]
+const SCREEN_BG: RGB = [15, 21, 26]
+
+const LIGHT_BG: RGB = [248, 250, 252]
+const LIGHT_GREEN: RGB = [38, 166, 154]
+const LIGHT_RED: RGB = [239, 83, 80]
+
+/** A trading screen like Hyperliquid (dark) or Binance / TradingView (light): candles on the left, volume below, order book numbers on the right. */
+function makeExchangeScreen(theme: 'dark' | 'light' = 'dark') {
+  const width = 1117
+  const height = 725
+  const pixels = createImage(width, height, theme === 'light' ? LIGHT_BG : SCREEN_BG)
+  const greenRgb = theme === 'light' ? LIGHT_GREEN : TEAL
+  const redRgb = theme === 'light' ? LIGHT_RED : CORAL
+
+  // Price candles.
+  const count = 62
+  const centers: number[] = []
+  for (let i = 0; i < count; i++) {
+    const x = 20 + i * 10.4 + 4
+    centers.push(x)
+    const green = i % 5 !== 1 && i % 5 !== 4
+    const rgb = green ? greenRgb : redRgb
+    const closeY = 320 + Math.sin(i * 0.33) * 55 + Math.sin(i * 0.11) * 95
+    const bodyHeight = 6 + ((i * 7) % 33)
+    const bodyTop = Math.max(160, Math.min(450, Math.round(closeY - bodyHeight / 2)))
+    const bodyBottom = bodyTop + bodyHeight
+    const wickTop = bodyTop - 4 - (i % 3) * 3
+    const wickBottom = bodyBottom + 4 + (i % 4) * 2
+    rect(pixels, width, Math.round(x - 0.5), wickTop, 1, wickBottom - wickTop + 1, rgb)
+    rect(pixels, width, Math.round(x - 3), bodyTop, 6, bodyHeight, rgb)
+  }
+
+  // Volume bars share the same columns and bottom line.
+  for (let i = 0; i < count; i++) {
+    const green = i % 5 !== 1 && i % 5 !== 4
+    const h = 8 + ((i * 13) % 38)
+    rect(pixels, width, Math.round(centers[i] - 3), 640 - h, 6, h, green ? greenRgb : redRgb)
+  }
+
+  // Order book: 13 red rows above 13 green rows, three number columns each.
+  for (let row = 0; row < 13; row++) {
+    const y = 146 + row * 22
+    const price = `48,${String(426 - row).padStart(3, '0')}`
+    drawSegmentText(pixels, width, height, 760, y, price, redRgb)
+    drawSegmentText(pixels, width, height, 850, y, `9.${String(17727 - row * 111)}`, redRgb)
+    drawSegmentText(pixels, width, height, 975, y, `49.${String(3889 - row * 97)}`, redRgb)
+  }
+  for (let row = 0; row < 13; row++) {
+    const y = 438 + row * 21
+    const price = `48,${String(415 - row).padStart(3, '0')}`
+    drawSegmentText(pixels, width, height, 760, y, price, greenRgb)
+    drawSegmentText(pixels, width, height, 850, y, `0.${String(4000 + row * 131)}`, greenRgb)
+    drawSegmentText(pixels, width, height, 975, y, `0.${String(4289 + row * 137)}`, greenRgb)
+  }
+
+  // Solid Buy / Sell buttons, coloured price tags and small coloured toolbar icons.
+  rect(pixels, width, 1080, 150, 30, 42, greenRgb)
+  rect(pixels, width, 1080, 220, 30, 42, redRgb)
+  rect(pixels, width, 693, 395, 42, 15, greenRgb)
+  rect(pixels, width, 693, 585, 42, 15, redRgb)
+  for (let i = 0; i < 6; i++) {
+    rect(pixels, width, 10, 330 + i * 46, 16, 16, i % 2 === 0 ? greenRgb : redRgb)
+  }
+
+  return { pixels, width, height, count, centers }
+}
+
 describe('candlestick image reader', () => {
   test('finds every green and red candle and ignores wide UI buttons', () => {
     const chart = makeChart({ width: 1000, height: 640, count: 12, startX: 100, spacing: 62, clutter: true })
@@ -212,6 +319,19 @@ describe('candlestick image reader', () => {
     expect(scan.usedBars).toBe(3)
     expect(scan.greenBars).toBe(2)
     expect(scan.redBars).toBe(1)
+  })
+
+  test('reads the price candles on an exchange screen and ignores the order book numbers', () => {
+    for (const theme of ['dark', 'light'] as const) {
+      const screen = makeExchangeScreen(theme)
+      const scan = detectCandlesFromPixels(screen.pixels, screen.width, screen.height)
+      expect(scan.totalDetected).toBeGreaterThanOrEqual(screen.count - 4)
+      expect(scan.totalDetected).toBeLessThanOrEqual(screen.count)
+      expect(scan.usedBars).toBe(25)
+      expect(scan.wasTruncated).toBe(true)
+      expect(scan.greenBars).toBeGreaterThan(5)
+      expect(scan.redBars).toBeGreaterThan(5)
+    }
   })
 
   test('throws a clear error when there are not enough candles', () => {

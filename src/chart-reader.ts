@@ -255,6 +255,10 @@ function extractCandidates(mask: Uint8Array, width: number, height: number): Can
       }
     }
     if (bestLength === 0 || bodyStart < 0) return
+    // A candle body is at least half as tall as it is wide. Letters, digits, order book numbers
+    // and toolbar icons have thin bars in short shapes, so this test removes them on any platform.
+    // A tall shape can still be a doji candle with long wicks, so keep tall bars.
+    if (bestLength < Math.max(2, runWidth * 0.5) && candleHeight < height * 0.035) return
 
     candidates.push({
       color: colorNumber === 1 ? 'green' : 'red',
@@ -439,7 +443,8 @@ function mergeFragments(clusters: Candidate[][], medianWidth: number): Candidate
 
 /** Favour a group with more and taller bars and with even spacing. */
 function clusterScore(bars: Candidate[]): number {
-  let score = bars.reduce((sum, bar) => sum + bar.height, 0) + bars.length * 35
+  // Tall bars weigh more than many tiny shapes, so a real candle row beats rows of small text.
+  let score = bars.reduce((sum, bar) => sum + bar.height, 0) + bars.length * 18
   if (bars.length >= 3) {
     const ordered = [...bars].sort((a, b) => a.xCenter - b.xCenter)
     const gaps: number[] = []

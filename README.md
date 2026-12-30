@@ -4,7 +4,7 @@ A phone-first installable PWA. Photograph a live candlestick chart, read up to 2
 
 ## What it does
 
-1. **Read** — `src/chart-reader.ts` finds red and green pixels on-device, separates candle shapes (wick + body), drops same-colored volume bars and wide UI buttons, keeps the latest 25 bars, and normalizes OHLC to a 0–100 range. When a frame is hard to read it retries with a low-colour pass for dim or washed-out photos, a channel pass that ignores colour casts, a split of candles that glow or blur joins together, and a zoom into the coloured chart area. The pass that finds the most candles wins.
+1. **Read** — `src/chart-reader.ts` finds red and green pixels on-device, separates candle shapes (wick + body), keeps the latest 25 bars, and normalizes OHLC to a 0–100 range. It filters trading-platform screen parts on any theme (dark or light): wide buttons, tags, icons and banners, bottom-aligned volume bars, and rows of text such as order book numbers, tickers, labels and toolbar names. Text has thin strokes in short shapes, so it fails the candle body test. The candle row with the most tall bars wins over rows of small shapes. When a frame is hard to read it retries with a low-colour pass for dim or washed-out photos, a channel pass that ignores colour casts, a split of candles that glow or blur joins together, and a zoom into the coloured chart area.
 2. **Decide** — `src/analysis.ts` runs four bots on the reconstructed candles:
 
    | Bot | Weight | Reads |
