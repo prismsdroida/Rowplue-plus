@@ -3,7 +3,7 @@ import '@fontsource-variable/jetbrains-mono'
 import './styles.css'
 
 import { buildChartScan, evaluateChart } from './analysis'
-import { ChartReadError, readChartFromBlob, readChartFromVideo } from './chart-reader'
+import { ChartReadError, clampStrictness, readChartFromBlob, readChartFromVideo } from './chart-reader'
 import { DEMO_CHARTS, DEMO_IMAGE_URLS, type DemoKey } from './demo-data'
 import {
   createHoldState,
@@ -56,6 +56,8 @@ interface StoredSettings {
   version: 2
   holdSeconds: number
   lastCall: LastCall | null
+  /** Learned text filter level on this device: -3 (keep small candles) to +3 (filter text harder). */
+  readerLevel: number
 }
 
 interface InstallPromptEvent extends Event {
@@ -141,7 +143,7 @@ const resultsView = byId<HTMLElement>('results-view')
 const brandBtn = byId<HTMLButtonElement>('brand-btn')
 const installBtn = byId<HTMLButtonElement>('install-btn')
 const takePhotoBtn = byId<HTMLButtonElement>('take-photo-btn')
-const uploadPhotoBtn = byId<HTMLButtonElement>('upload-photo-btn')
+const uploadPhotoBtn = byId<HTMLElement>('upload-photo-btn')
 const dropzone = byId<HTMLDivElement>('dropzone')
 const cameraInput = byId<HTMLInputElement>('camera-input')
 const uploadInput = byId<HTMLInputElement>('upload-input')
@@ -183,6 +185,10 @@ const guardLiveRead = byId<HTMLDivElement>('guard-live-read')
 const guardLiveTag = byId<HTMLElement>('guard-live-tag')
 const guardLiveGrid = byId<HTMLDListElement>('guard-live-grid')
 const guardLiveBars = byId<HTMLDivElement>('guard-live-bars')
+const learnNote = byId<HTMLElement>('learn-note')
+const learnTextBtn = byId<HTMLButtonElement>('learn-text-btn')
+const learnMoreBtn = byId<HTMLButtonElement>('learn-more-btn')
+const learnResetBtn = byId<HTMLButtonElement>('learn-reset-btn')
 
 const guardAnnouncer = byId<HTMLElement>('guard-announcer')
 const toastEl = byId<HTMLDivElement>('toast')
@@ -194,8 +200,8 @@ const cameraHint = byId<HTMLElement>('camera-hint')
 const cameraLive = byId<HTMLElement>('camera-live')
 const cameraShutter = byId<HTMLButtonElement>('camera-shutter')
 const cameraCloseBtn = byId<HTMLButtonElement>('camera-close')
-const cameraFallbackBtn = byId<HTMLButtonElement>('camera-fallback')
-const cameraPickBtn = byId<HTMLButtonElement>('camera-pick')
+const cameraFallbackBtn = byId<HTMLElement>('camera-fallback')
+const cameraPickBtn = byId<HTMLElement>('camera-pick')
 const cameraSheetError = byId<HTMLElement>('camera-sheet-error')
 
 const demoButtons = [...document.querySelectorAll<HTMLButtonElement>('.demo-btn')]
@@ -205,7 +211,7 @@ const demoButtons = [...document.querySelectorAll<HTMLButtonElement>('.demo-btn'
    ───────────────────────────────────────────────────────────── */
 
 function blankSettings(): StoredSettings {
-  return { version: 2, holdSeconds: DEFAULT_HOLD_SECONDS, lastCall: null }
+  return { version: 2, holdSeconds: DEFAULT_HOLD_SECONDS, lastCall: null, readerLevel: 0 }
 }
 
 function loadSettings(): StoredSettings {
@@ -237,7 +243,8 @@ function loadSettings(): StoredSettings {
       }
     }
 
-    return { version: 2, holdSeconds, lastCall }
+    const readerLevel = clampStrictness(typeof parsed.readerLevel === 'number' ? parsed.readerLevel : 0)
+    return { version: 2, holdSeconds, lastCall, readerLevel }
   } catch {
     return blankSettings()
   }
@@ -246,10 +253,11 @@ function loadSettings(): StoredSettings {
 const settings = loadSettings()
 let holdSeconds = settings.holdSeconds
 let lastCall: LastCall | null = settings.lastCall
+let readerLevel = settings.readerLevel
 
 function saveSettings(): void {
   try {
-    const payload: StoredSettings = { version: 2, holdSeconds, lastCall }
+    const payload: StoredSettings = { version: 2, holdSeconds, lastCall, readerLevel }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(payload))
   } catch {
     // Private mode or full storage: the app still works in memory.
@@ -263,6 +271,8 @@ function saveSettings(): void {
 let currentView: ViewName = 'scan'
 let current: ResultState | null = null
 let holdState: HoldState | null = null
+/** The image of the last photo, upload or demo scan, kept so the reader can re-read it after a correction. */
+let lastReadBlob: Blob | null = null
 
 let liveStream: MediaStream | null = null
 let handoffStream: MediaStream | null = null
@@ -374,6 +384,47 @@ function chooseHoldSeconds(value: number): void {
 }
 
 /* ─────────────────────────────────────────────────────────────
+   On-device learning: the user's corrections tune the reader filter
+   ───────────────────────────────────────────────────────────── */
+
+function updateLearnNote(): void {
+  if (readerLevel > 0) learnNote.textContent = `Learned on this device: stricter text filter (step ${readerLevel} of 3).`
+  else if (readerLevel < 0) learnNote.textContent = `Learned on this device: keeps smaller candles (step ${-readerLevel} of 3).`
+  else learnNote.textContent = 'Default filter. If a read is wrong, tell the reader. It learns on this device.'
+  learnResetBtn.hidden = readerLevel === 0
+}
+
+async function teachReader(nextLevel: number, message: string): Promise<void> {
+  const next = clampStrictness(nextLevel)
+  if (next === readerLevel) {
+    toast(next > 0 ? 'The text filter is already at its strictest.' : next < 0 ? 'The filter is already at its loosest.' : 'The filter is already at the default.')
+    return
+  }
+  readerLevel = next
+  saveSettings()
+  updateLearnNote()
+  toast(message)
+  const blob = lastReadBlob
+  const source = current?.source
+  if (blob && source) {
+    const view = currentView
+    const token = ++scanToken
+    try {
+      const scan = await readChartFromBlob(blob, readerLevel)
+      if (token !== scanToken) return
+      showResults(scan, source, `${message} This chart was read again with the new filter.`)
+      setView(view)
+    } catch (error) {
+      if (token !== scanToken) return
+      toast(friendlyReadError(error))
+    }
+    return
+  }
+  // A live camera frame cannot be replayed. The next live check uses the new filter right away.
+  if (holdState?.live) void runMonitorTick()
+}
+
+/* ─────────────────────────────────────────────────────────────
    Scan pipeline
    ───────────────────────────────────────────────────────────── */
 
@@ -427,7 +478,8 @@ async function runChartBlob(blob: Blob, source: ScanSource): Promise<void> {
   try {
     // Let the busy state paint, then read on the next frame. No fixed wait.
     await nextPaint()
-    const scan = await readChartFromBlob(blob)
+    lastReadBlob = blob
+    const scan = await readChartFromBlob(blob, readerLevel)
     if (token !== scanToken) return
     showResults(scan, source)
   } catch (error) {
@@ -468,7 +520,8 @@ async function runDemo(key: DemoKey): Promise<void> {
     const blob = await response.blob()
     if (!blob.type.startsWith('image/')) throw new Error('Demo image could not be loaded.')
     await nextPaint()
-    const scan = await readChartFromBlob(blob)
+    lastReadBlob = blob
+    const scan = await readChartFromBlob(blob, readerLevel)
     if (token !== scanToken) return
     showResults(scan, source)
   } catch {
@@ -488,6 +541,7 @@ function goScan(): void {
   stopLiveWatch()
   current = null
   holdState = null
+  lastReadBlob = null
   guardLiveRead.hidden = true
   hideScanError()
   setCaptureBusy(false)
@@ -1009,7 +1063,7 @@ async function runMonitorTick(): Promise<void> {
   try {
     let scan: ChartScan
     try {
-      scan = readChartFromVideo(guardVideo)
+      scan = readChartFromVideo(guardVideo, readerLevel)
     } catch (error) {
       // A frame without a readable chart is skipped. It never changes or clears the call.
       if (error instanceof ChartReadError) return
@@ -1120,7 +1174,7 @@ function scanSheetFrame(): void {
   if (cameraSheet.hidden || sheetBusy || cameraView.readyState < 2 || !cameraView.videoWidth) return
   sheetBusy = true
   try {
-    const scan = readChartFromVideo(cameraView)
+    const scan = readChartFromVideo(cameraView, readerLevel)
     cameraSheet.classList.add('is-ready')
     setSheetHint(`Chart found: ${scan.usedBars} bars. Tap Read this frame.`)
     cameraLive.textContent = liveReadLine(scan, evaluateChart(scan, lastCall))
@@ -1144,7 +1198,7 @@ function useSheetFrame(): void {
   let scan: ChartScan
   try {
     // Read the frame at the moment of the tap, so a moving chart is read fresh.
-    scan = readChartFromVideo(cameraView)
+    scan = readChartFromVideo(cameraView, readerLevel)
   } catch (error) {
     if (error instanceof ChartReadError && error.code === 'too-few' && error.found > 0) {
       setSheetHint(`Found only ${error.found} candle${error.found === 1 ? '' : 's'}. Move closer and keep the whole chart inside the box.`)
@@ -1165,16 +1219,17 @@ function useSheetFrame(): void {
   showResults(scan, { kind: 'camera', label: 'Camera scan' })
 }
 
-function usePhoneCamera(): void {
-  closeCameraSheet()
-  cameraInput.click()
-}
-
-function pickImageFile(): void {
-  closeCameraSheet()
-  hideScanError()
-  setView('scan')
-  uploadInput.click()
+/** Labels open their file input natively. Close the camera sheet after the picker opens. */
+function closeSheetAfterPick(label: HTMLElement, input: HTMLInputElement): void {
+  label.addEventListener('click', () => {
+    window.setTimeout(() => closeCameraSheet(), 0)
+  })
+  label.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    event.preventDefault()
+    closeCameraSheet()
+    input.click()
+  })
 }
 
 /** Take an image from the clipboard or from a file dropped anywhere on the page. */
@@ -1197,8 +1252,8 @@ cameraShutter.addEventListener('click', () => {
   else void openCameraSheet()
 })
 cameraCloseBtn.addEventListener('click', () => closeCameraSheet())
-cameraFallbackBtn.addEventListener('click', usePhoneCamera)
-cameraPickBtn.addEventListener('click', pickImageFile)
+closeSheetAfterPick(cameraFallbackBtn, cameraInput)
+closeSheetAfterPick(cameraPickBtn, uploadInput)
 
 // Paste a screenshot with Ctrl+V (or Cmd+V). This works anywhere on the page.
 document.addEventListener('paste', (event) => {
@@ -1241,21 +1296,31 @@ cameraSheet.addEventListener('click', (event) => {
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !cameraSheet.hidden) closeCameraSheet()
 })
-uploadPhotoBtn.addEventListener('click', () => uploadInput.click())
+// The Choose image control is a label tied to the file input. Enter and Space open it too.
+uploadPhotoBtn.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  event.preventDefault()
+  uploadInput.click()
+})
 brandBtn.addEventListener('click', goScan)
 scanAgainBtn.addEventListener('click', goScan)
 scanAnotherBottom.addEventListener('click', goScan)
 scanErrorClose.addEventListener('click', hideScanError)
 
+// Clear the input before the picker opens, not while the chosen file is still being read.
+cameraInput.addEventListener('click', () => {
+  cameraInput.value = ''
+})
 cameraInput.addEventListener('change', () => {
   const file = cameraInput.files?.[0]
-  cameraInput.value = ''
   if (file) void handleFile(file, 'camera')
 })
 
+uploadInput.addEventListener('click', () => {
+  uploadInput.value = ''
+})
 uploadInput.addEventListener('change', () => {
   const file = uploadInput.files?.[0]
-  uploadInput.value = ''
   if (file) void handleFile(file, 'upload')
 })
 
@@ -1305,6 +1370,16 @@ for (const button of demoButtons) {
 holdSelect.addEventListener('change', () => chooseHoldSeconds(Number(holdSelect.value)))
 guardHoldSelect.addEventListener('change', () => chooseHoldSeconds(Number(guardHoldSelect.value)))
 
+learnTextBtn.addEventListener('click', () => {
+  void teachReader(readerLevel + 1, 'Learned: filter text and numbers harder.')
+})
+learnMoreBtn.addEventListener('click', () => {
+  void teachReader(readerLevel - 1, 'Learned: keep smaller candles.')
+})
+learnResetBtn.addEventListener('click', () => {
+  void teachReader(0, 'Reader filter reset to default.')
+})
+
 guardToggleBtn.addEventListener('click', () => {
   if (!holdState) return
   if (holdState.live) {
@@ -1351,6 +1426,7 @@ window.addEventListener('appinstalled', () => {
    ───────────────────────────────────────────────────────────── */
 
 populateHoldSelects()
+updateLearnNote()
 setView('scan')
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {

@@ -28,6 +28,36 @@ interface Candidate {
   bodyBottom: number
 }
 
+/**
+ * Strictness learned on this device from the user's corrections.
+ * 0 is the default filter. Positive values filter text and numbers harder.
+ * Negative values keep smaller candles.
+ */
+export type ReaderStrictness = number
+
+interface Tuning {
+  /** Short shapes need a body at least this tall compared with their width. */
+  bodyRatio: number
+  /** Remove a row group when this many peers share its top and bottom lines. */
+  textPeers: number
+  /** Remove bars shorter than this share of the cluster median height. */
+  shortRatio: number
+}
+
+export function clampStrictness(strictness: number): number {
+  if (!Number.isFinite(strictness)) return 0
+  return Math.max(-3, Math.min(3, Math.round(strictness)))
+}
+
+function tuningOf(strictness: ReaderStrictness = 0): Tuning {
+  const s = clampStrictness(strictness)
+  return {
+    bodyRatio: 0.5 + s * 0.08,
+    textPeers: Math.max(2, Math.min(5, 3 - s)),
+    shortRatio: 0.45 + s * 0.04,
+  }
+}
+
 interface MaskProfile {
   name: string
   minValue: number
@@ -129,7 +159,32 @@ function makeMask(pixels: Uint8ClampedArray | Uint8Array, width: number, height:
     if (colorNumber !== 0) mask[index] = colorNumber
   }
 
+  eraseThinVerticalRuns(mask, width, height)
   return mask
+}
+
+/**
+ * Coloured current-price lines, dotted guides and other 1-2 px tall marks can join candles into
+ * one wide shape. A candle body or wick column is always taller than 2 px, so those marks are
+ * erased from the mask before shapes are grouped.
+ */
+function eraseThinVerticalRuns(mask: Uint8Array, width: number, height: number): void {
+  for (let x = 0; x < width; x++) {
+    let y = 0
+    while (y < height) {
+      const value = mask[y * width + x]
+      if (value === 0) {
+        y += 1
+        continue
+      }
+      let end = y + 1
+      while (end < height && mask[end * width + x] === value) end += 1
+      if (end - y <= 2) {
+        for (let yy = y; yy < end; yy++) mask[yy * width + x] = 0
+      }
+      y = end
+    }
+  }
 }
 
 /**
@@ -197,7 +252,7 @@ function splitByBodyGaps(
   return spans
 }
 
-function extractCandidates(mask: Uint8Array, width: number, height: number): Candidate[] {
+function extractCandidates(mask: Uint8Array, width: number, height: number, tuning: Tuning = tuningOf(0)): Candidate[] {
   const candidates: Candidate[] = []
   const total = width * height
   const visited = new Uint8Array(total)
@@ -258,7 +313,7 @@ function extractCandidates(mask: Uint8Array, width: number, height: number): Can
     // A candle body is at least half as tall as it is wide. Letters, digits, order book numbers
     // and toolbar icons have thin bars in short shapes, so this test removes them on any platform.
     // A tall shape can still be a doji candle with long wicks, so keep tall bars.
-    if (bestLength < Math.max(2, runWidth * 0.5) && candleHeight < height * 0.035) return
+    if (bestLength < Math.max(2, runWidth * tuning.bodyRatio) && candleHeight < height * 0.035) return
 
     candidates.push({
       color: colorNumber === 1 ? 'green' : 'red',
@@ -372,12 +427,18 @@ function dropVolumeBars(group: Candidate[], imageHeight: number): Candidate[] {
 
   const bucketIds = new Set(largest)
   const others = group.filter((candidate) => !bucketIds.has(candidate))
-  const maxBottom = Math.max(...group.map((candidate) => candidate.bottom))
-  const bucketBottom = Math.max(...largest.map((candidate) => candidate.bottom))
-  const atBottom = bucketBottom >= maxBottom - tolerance * 2
-  if (!atBottom) return group
-
   if (others.length === 0) return []
+
+  // Most screens put the volume pane fully below the price chart. Only a few stray marks
+  // (a label, an axis tick) may reach the volume area, so allow a small share of overlap.
+  const bucketTop = Math.min(...largest.map((candidate) => candidate.top))
+  const reaching = others.filter((candidate) => candidate.bottom >= bucketTop - tolerance).length
+  if (reaching <= Math.max(2, Math.floor(others.length * 0.05))) return others
+
+  // Otherwise the volume group must be shorter than the price candles and share the lowest line.
+  const bucketBottom = Math.max(...largest.map((candidate) => candidate.bottom))
+  const otherMaxBottom = Math.max(...others.map((candidate) => candidate.bottom))
+  if (bucketBottom < otherMaxBottom - tolerance * 2) return group
   const bucketHeight = median(largest.map((candidate) => candidate.height))
   const otherHeight = median(others.map((candidate) => candidate.height))
   if (bucketHeight < otherHeight * 0.8) return others
@@ -407,14 +468,34 @@ export function inspectCandidates(pixels: Uint8ClampedArray | Uint8Array, width:
 }
 
 /**
+ * Order book numbers, tickers and labels sit in rows. The glyphs of one text row share almost the
+ * same top and bottom line and the same height. Real candles in a row have different tops and
+ * bottoms, so a group of bars that share both lines is text and is removed.
+ */
+function dropAlignedTextRows(bars: Candidate[], tuning: Tuning = tuningOf(0)): Candidate[] {
+  if (bars.length < 4) return bars
+  // Glyphs of one text row line up within a pixel or two, whatever the font size.
+  const tolerance = 2
+  return bars.filter((bar) => {
+    let peers = 0
+    for (const other of bars) {
+      if (other === bar) continue
+      if (Math.abs(other.top - bar.top) <= tolerance && Math.abs(other.bottom - bar.bottom) <= tolerance) peers += 1
+    }
+    return peers < tuning.textPeers
+  })
+}
+
+/**
  * Small text glyphs in the same color as the candles can pass the shape filter.
  * In a group of candles they are much shorter and narrower than the real bars.
  */
-function filterClusterBars(cluster: Candidate[]): Candidate[] {
-  if (cluster.length < 4) return cluster
-  const medWidth = median(cluster.map((bar) => bar.width))
-  const medHeight = median(cluster.map((bar) => bar.height))
-  return cluster.filter((bar) => !(bar.height < medHeight * 0.45 && bar.width < medWidth * 0.72))
+function filterClusterBars(cluster: Candidate[], tuning: Tuning = tuningOf(0)): Candidate[] {
+  const kept = dropAlignedTextRows(cluster, tuning)
+  if (kept.length < 4) return kept
+  const medWidth = median(kept.map((bar) => bar.width))
+  const medHeight = median(kept.map((bar) => bar.height))
+  return kept.filter((bar) => !(bar.height < medHeight * tuning.shortRatio && bar.width < medWidth * 0.72))
 }
 
 /** Neighbouring groups that look like one chart cut by a glare spot or an overlay are joined. */
@@ -458,7 +539,7 @@ function clusterScore(bars: Candidate[]): number {
   return score
 }
 
-function pickBars(candidates: Candidate[], height: number): Candidate[] {
+function pickBars(candidates: Candidate[], height: number, tuning: Tuning = tuningOf(0)): Candidate[] {
   if (candidates.length === 0) return []
   const sorted = [...candidates].sort((a, b) => a.x0 - b.x0 || a.xCenter - b.xCenter)
   const medianWidth = Math.max(2, median(candidates.map((candidate) => candidate.width)))
@@ -489,7 +570,7 @@ function pickBars(candidates: Candidate[], height: number): Candidate[] {
   let best: Candidate[] = []
   let bestScore = -Infinity
   for (const cluster of mergeFragments(clusters, medianWidth)) {
-    const priceBars = dedupeByX(dropVolumeBars(filterClusterBars(cluster), height))
+    const priceBars = trimSpacingOutliers(dedupeByX(dropVolumeBars(filterClusterBars(cluster, tuning), height)))
     if (priceBars.length === 0) continue
     const score = clusterScore(priceBars)
     if (score > bestScore) {
@@ -498,6 +579,21 @@ function pickBars(candidates: Candidate[], height: number): Candidate[] {
     }
   }
   return best
+}
+
+/** Drop a stray bar far from the candle row at the start or end of a group, such as a toolbar icon. */
+function trimSpacingOutliers(bars: Candidate[]): Candidate[] {
+  if (bars.length < 5) return bars
+  const ordered = [...bars].sort((a, b) => a.xCenter - b.xCenter)
+  const gaps: number[] = []
+  for (let index = 1; index < ordered.length; index++) gaps.push(ordered[index].xCenter - ordered[index - 1].xCenter)
+  const medGap = median(gaps)
+  if (medGap <= 0) return bars
+  let start = 0
+  let end = ordered.length - 1
+  while (end - start >= 4 && ordered[start + 1].xCenter - ordered[start].xCenter > medGap * 3.5) start += 1
+  while (end - start >= 4 && ordered[end].xCenter - ordered[end - 1].xCenter > medGap * 3.5) end -= 1
+  return ordered.slice(start, end + 1)
 }
 
 function barsToScan(best: Candidate[], maxBars: number): ChartScan {
@@ -522,11 +618,17 @@ interface PassResult {
   medHeight: number
 }
 
-function runPass(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number, profile: MaskProfile): PassResult | null {
+function runPass(
+  pixels: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number,
+  profile: MaskProfile,
+  tuning: Tuning,
+): PassResult | null {
   const mask = makeMask(pixels, width, height, profile)
-  const candidates = extractCandidates(mask, width, height)
+  const candidates = extractCandidates(mask, width, height, tuning)
   if (candidates.length === 0) return null
-  const bars = pickBars(candidates, height)
+  const bars = pickBars(candidates, height, tuning)
   if (bars.length === 0) return null
   return {
     bars,
@@ -546,15 +648,17 @@ export function detectCandlesFromPixels(
   width: number,
   height: number,
   maxBars = MAX_BARS,
+  strictness: ReaderStrictness = 0,
 ): ChartScan {
   if (width < 20 || height < 20) throw new ChartReadError('image', 'This image is too small to read.')
 
+  const tuning = tuningOf(strictness)
   let best: Candidate[] = []
   let partial = 0
   let reference: PassResult | null = null
 
   for (const profile of PROFILES) {
-    const pass = runPass(pixels, width, height, profile)
+    const pass = runPass(pixels, width, height, profile, tuning)
     if (!pass) continue
     if (pass.bars.length > partial) partial = pass.bars.length
     if (pass.bars.length < 3) continue
@@ -692,12 +796,17 @@ function coloredBounds(
   return { x, y, width: x1 - x + 1, height: y1 - y + 1 }
 }
 
-function readFrameFromSource(source: CanvasImageSource, sourceWidth: number, sourceHeight: number): ChartScan {
+function readFrameFromSource(
+  source: CanvasImageSource,
+  sourceWidth: number,
+  sourceHeight: number,
+  strictness: ReaderStrictness = 0,
+): ChartScan {
   const frame = drawToImageData(source, sourceWidth, sourceHeight)
   let firstScan: ChartScan | null = null
   let firstError: ChartReadError | null = null
   try {
-    firstScan = detectCandlesFromPixels(frame.data.data, frame.width, frame.height)
+    firstScan = detectCandlesFromPixels(frame.data.data, frame.width, frame.height, MAX_BARS, strictness)
   } catch (error) {
     firstError = error instanceof ChartReadError ? error : new ChartReadError('image', 'This image could not be read.')
   }
@@ -721,7 +830,7 @@ function readFrameFromSource(source: CanvasImageSource, sourceWidth: number, sou
       if (areaRatio <= 0.85 && crop.width >= 24 && crop.height >= 24) {
         try {
           const zoom = drawToImageData(source, sourceWidth, sourceHeight, crop)
-          const zoomScan = detectCandlesFromPixels(zoom.data.data, zoom.width, zoom.height)
+          const zoomScan = detectCandlesFromPixels(zoom.data.data, zoom.width, zoom.height, MAX_BARS, strictness)
           if (
             !firstScan ||
             zoomScan.usedBars > firstScan.usedBars ||
@@ -771,20 +880,20 @@ async function loadImageSource(file: Blob): Promise<{ source: CanvasImageSource;
 }
 
 /** Read candles from an uploaded or photographed image. */
-export async function readChartFromBlob(file: Blob): Promise<ChartScan> {
+export async function readChartFromBlob(file: Blob, strictness: ReaderStrictness = 0): Promise<ChartScan> {
   const loaded = await loadImageSource(file)
   try {
     if (!loaded.width || !loaded.height) throw new ChartReadError('image', 'This image has no readable size.')
-    return readFrameFromSource(loaded.source, loaded.width, loaded.height)
+    return readFrameFromSource(loaded.source, loaded.width, loaded.height, strictness)
   } finally {
     loaded.cleanup()
   }
 }
 
 /** Read candles from the current frame of a live camera video. */
-export function readChartFromVideo(video: HTMLVideoElement): ChartScan {
+export function readChartFromVideo(video: HTMLVideoElement, strictness: ReaderStrictness = 0): ChartScan {
   if (!video.videoWidth || !video.videoHeight) {
     throw new ChartReadError('image', 'The camera picture is not ready yet.')
   }
-  return readFrameFromSource(video, video.videoWidth, video.videoHeight)
+  return readFrameFromSource(video, video.videoWidth, video.videoHeight, strictness)
 }

@@ -148,6 +148,17 @@ p {
   color: var(--lime);
 }
 
+/* File inputs stay in the page so a label tap opens the picker in every browser. */
+.file-input {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* ─────────────────────────────────────────────────────────────
    Buttons and shared bits
    ───────────────────────────────────────────────────────────── */
@@ -2689,4 +2700,37 @@ p {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Teach the reader: on-device correction feedback */
+.learn-block {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.12));
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.learn-note {
+  margin: 6px 0 10px;
+  font-size: 0.86rem;
+  line-height: 1.35;
+  color: var(--muted, #9aa4b2);
+}
+
+.learn-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.learn-actions .btn {
+  flex: 1 1 auto;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+}
+
+.learn-actions .btn[hidden] {
+  display: none;
 }
